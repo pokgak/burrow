@@ -115,7 +115,18 @@ pub fn init(service_name: &'static str, otlp_endpoint: Option<&str>) -> Telemetr
             tracing_subscriber::registry()
                 .with(filter)
                 .with(logs)
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
+                // Context activation off is what lets `adopt` work. On, entering
+                // a span starts its OpenTelemetry context, and `set_parent` on a
+                // started span fails with `AlreadyStarted`; an incoming
+                // `traceparent` was therefore dropped and every node-side span
+                // began a trace of its own. Off, a contextual span takes its
+                // parent from the tracing tree when its context is first asked
+                // for, which is after `adopt` has run.
+                .with(
+                    tracing_opentelemetry::layer()
+                        .with_tracer(tracer)
+                        .with_context_activation(false),
+                )
                 .init();
             tracing::info!(endpoint, service_name, "exporting traces over otlp");
             Telemetry {
@@ -214,11 +225,109 @@ pub mod propagation {
     /// Adopts an incoming request's trace context as the current span's parent.
     ///
     /// A request without one simply starts its own trace, which is what a
-    /// direct call to a node should do.
+    /// direct call to a node should do. The calling span must still be able to
+    /// take a parent: [`init`] builds its layer without context activation, so
+    /// the span has not started its OpenTelemetry context yet when this runs.
     pub fn adopt(metadata: &MetadataMap) {
+        use opentelemetry::trace::TraceContextExt as _;
+
         let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
             propagator.extract(&MetadataExtractor(metadata))
         });
-        let _ = tracing::Span::current().set_parent(parent);
+        // A request carrying no context extracts to an invalid one, which is
+        // not a failure. Only a real parent that could not be attached is, and
+        // that must not pass silently: it is the difference between a joined
+        // trace and two unrelated ones.
+        if parent.span().span_context().is_valid()
+            && tracing::Span::current().set_parent(parent).is_err()
+        {
+            tracing::warn!("the incoming trace context could not be adopted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use super::propagation;
+
+    /// Keeps what a provider hands it, so a test can ask which trace a span
+    /// landed in without the SDK's in-memory exporter feature.
+    #[derive(Clone, Debug, Default)]
+    struct Capture(Arc<Mutex<Vec<SpanData>>>);
+
+    impl SpanExporter for Capture {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            self.0.lock().expect("poisoned").extend(batch);
+            Ok(())
+        }
+    }
+
+    fn process(span: &SpanData) -> String {
+        span.attributes
+            .iter()
+            .find(|pair| pair.key.as_str() == "process")
+            .map(|pair| pair.value.to_string())
+            .unwrap_or_default()
+    }
+
+    /// The hop the orchestrator makes to a node, as a test can make it: one
+    /// span injects into a request, a second span with no tracing parent adopts
+    /// it. Both must end in one trace, the second under the first.
+    #[test]
+    fn adopt_joins_the_trace_that_injected_it() {
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let capture = Capture::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(capture.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer("test"))
+                .with_context_activation(false),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut request = tonic::metadata::MetadataMap::new();
+            {
+                let caller = tracing::info_span!("create_sandbox", process = "orchestrator");
+                let _entered = caller.enter();
+                propagation::inject(&mut request);
+            }
+            {
+                let handler = tracing::info_span!("create_sandbox", process = "node");
+                let _entered = handler.enter();
+                propagation::adopt(&request);
+            }
+        });
+
+        let spans = capture.0.lock().expect("poisoned");
+        assert_eq!(spans.len(), 2, "one span per end of the hop");
+        let caller = spans
+            .iter()
+            .find(|span| process(span) == "orchestrator")
+            .expect("the caller's span");
+        let handler = spans
+            .iter()
+            .find(|span| process(span) == "node")
+            .expect("the node's span");
+        assert_eq!(
+            handler.span_context.trace_id(),
+            caller.span_context.trace_id(),
+            "the node's span must continue the caller's trace",
+        );
+        assert_eq!(
+            handler.parent_span_id,
+            caller.span_context.span_id(),
+            "the node's span must hang under the caller's",
+        );
     }
 }

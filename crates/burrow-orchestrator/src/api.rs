@@ -2942,6 +2942,10 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::CreateSandboxRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
+        // Continues the caller's trace here and, through the node call a create
+        // ends in, on the node that builds the sandbox. Without this a create
+        // began a trace of its own, so nothing joined the request that caused it.
+        burrow_common::telemetry::propagation::adopt(req.metadata());
         let phases = Phases::new();
         let metadata = req.metadata().clone();
         let req = req.into_inner();

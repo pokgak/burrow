@@ -733,6 +733,11 @@ impl NodeService for NodeApi {
     }
 
     /// Takes a sandbox's state and keeps it as a snapshot object.
+    ///
+    /// The span is what `adopt` attaches the orchestrator's context to: without
+    /// one the snapshot was a trace of its own, unrelated to the request that
+    /// asked for it.
+    #[tracing::instrument(skip_all, fields(sandbox_id, snapshot_id))]
     async fn create_snapshot(
         &self,
         req: Request<nodepb::NodeCreateSnapshotRequest>,
@@ -740,6 +745,8 @@ impl NodeService for NodeApi {
         self.sandboxes.admit()?;
         burrow_common::telemetry::propagation::adopt(req.metadata());
         let req = req.into_inner();
+        tracing::Span::current().record("sandbox_id", req.sandbox_id.as_str());
+        tracing::Span::current().record("snapshot_id", req.snapshot_id.as_str());
         if req.snapshot_id.is_empty() {
             return Err(Status::invalid_argument("snapshot_id is required"));
         }
@@ -1335,6 +1342,7 @@ impl NodeService for NodeApi {
     /// A policy override is held to exactly the checks a create is: the child
     /// is a sandbox on this node like any other, and one created by a different
     /// call must not be able to carry a policy a create would have refused.
+    #[tracing::instrument(skip_all, fields(sandbox_id, child_id))]
     async fn fork_sandbox(
         &self,
         req: Request<nodepb::NodeForkRequest>,
@@ -1342,6 +1350,8 @@ impl NodeService for NodeApi {
         self.sandboxes.admit()?;
         burrow_common::telemetry::propagation::adopt(req.metadata());
         let req = req.into_inner();
+        tracing::Span::current().record("sandbox_id", req.sandbox_id.as_str());
+        tracing::Span::current().record("child_id", req.child_id.as_str());
         if req.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));
         }
