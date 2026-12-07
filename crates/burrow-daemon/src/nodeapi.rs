@@ -1076,12 +1076,15 @@ impl NodeService for NodeApi {
         Ok(Response::new(redact_secrets(sandbox)))
     }
 
+    #[tracing::instrument(skip_all, fields(sandbox_id))]
     async fn pause_sandbox(
         &self,
         req: Request<nodepb::NodeSandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
+        burrow_common::telemetry::propagation::adopt(req.metadata());
         let id = req.into_inner().sandbox_id;
+        tracing::Span::current().record("sandbox_id", id.as_str());
         let sandbox = self
             .sandboxes
             .detached(move |sandboxes| async move { sandboxes.pause(&id).await })
@@ -1089,12 +1092,15 @@ impl NodeService for NodeApi {
         Ok(Response::new(redact_secrets(sandbox)))
     }
 
+    #[tracing::instrument(skip_all, fields(sandbox_id))]
     async fn resume_sandbox(
         &self,
         req: Request<nodepb::NodeSandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
+        burrow_common::telemetry::propagation::adopt(req.metadata());
         let id = req.into_inner().sandbox_id;
+        tracing::Span::current().record("sandbox_id", id.as_str());
         let sandbox = self
             .sandboxes
             .detached(move |sandboxes| async move { sandboxes.resume(&id).await })

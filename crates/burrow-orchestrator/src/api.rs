@@ -3063,11 +3063,13 @@ impl Burrow for ApiService {
         Ok(Response::new(api::DeleteSandboxResponse {}))
     }
 
+    #[tracing::instrument(skip_all, fields(sandbox_id))]
     async fn pause_sandbox(
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let id = self.resolve(&req.into_inner().sandbox_id).await;
+        tracing::Span::current().record("sandbox_id", id.as_str());
         let (mut client, _admitted) = self.admitted_node_for(&id).await?;
         let sandbox = client
             .pause_sandbox(nodepb::NodeSandboxRef { sandbox_id: id })
@@ -3078,11 +3080,13 @@ impl Burrow for ApiService {
         Ok(Response::new(sandbox))
     }
 
+    #[tracing::instrument(skip_all, fields(sandbox_id))]
     async fn resume_sandbox(
         &self,
         req: Request<api::SandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let id = self.resolve(&req.into_inner().sandbox_id).await;
+        tracing::Span::current().record("sandbox_id", id.as_str());
         if let Some(sandbox) = self.unplaced(&id).await {
             return self.take_up(sandbox).await.map(Response::new);
         }
@@ -3485,12 +3489,15 @@ impl Burrow for ApiService {
     /// there is nothing to place: the child is built where the state already
     /// is. That node is held to having room for the child's memory first, as
     /// a create's node is, and charged its CPU once it exists.
+    #[tracing::instrument(skip_all, fields(sandbox_id))]
     async fn fork_sandbox(
         &self,
         req: Request<api::ForkSandboxRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
+        burrow_common::telemetry::propagation::adopt(req.metadata());
         let mut req = req.into_inner();
         let source_id = self.resolve(&req.sandbox_id).await;
+        tracing::Span::current().record("sandbox_id", source_id.as_str());
         let node_id = self.node_of(&source_id)?;
         // A fork has no placement decision to constrain: the child is built
         // where its source's state is, so labels are checked against that node
@@ -3692,12 +3699,15 @@ impl Burrow for ApiService {
         }
     }
 
+    #[tracing::instrument(skip_all, fields(sandbox_id))]
     async fn create_snapshot(
         &self,
         req: Request<api::CreateSnapshotRequest>,
     ) -> Result<Response<common::Snapshot>, Status> {
+        burrow_common::telemetry::propagation::adopt(req.metadata());
         let req = req.into_inner();
         let sandbox_id = self.resolve(&req.sandbox_id).await;
+        tracing::Span::current().record("sandbox_id", sandbox_id.as_str());
         let node_id = self.node_of(&sandbox_id)?;
         // The orchestrator owns the id namespace, here as everywhere else.
         let snapshot_id = burrow_common::SnapshotId::generate().to_string();
