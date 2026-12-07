@@ -74,11 +74,15 @@ impl Telemetry {
 }
 
 fn resource(service_name: &'static str) -> Resource {
-    Resource::builder_empty()
-        .with_attributes([
-            KeyValue::new("service.name", service_name),
-            KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-        ])
+    // `builder_empty` reads nothing from the environment, which left every span
+    // from a `hostNetwork` daemon without the node it runs on: the collector
+    // cannot tell those pods apart by address, so it attributes them to
+    // whichever one the node's IP resolves to. `OTEL_RESOURCE_ATTRIBUTES` is
+    // how a deployment names that node, and the service name stays ours rather
+    // than the environment's.
+    Resource::builder()
+        .with_service_name(service_name)
+        .with_attributes([KeyValue::new("service.version", env!("CARGO_PKG_VERSION"))])
         .build()
 }
 
@@ -328,6 +332,24 @@ mod tests {
             handler.parent_span_id,
             caller.span_context.span_id(),
             "the node's span must hang under the caller's",
+        );
+    }
+
+    /// The resource a daemon exports under, which decides whether a collector
+    /// can name the node a `hostNetwork` pod runs on.
+    #[test]
+    fn resource_names_the_service_from_the_argument() {
+        let resource = super::resource("burrowd");
+        let attribute = |key: &str| {
+            resource
+                .iter()
+                .find(|(name, _)| name.as_str() == key)
+                .map(|(_, value)| value.to_string())
+        };
+        assert_eq!(attribute("service.name").as_deref(), Some("burrowd"));
+        assert_eq!(
+            attribute("service.version").as_deref(),
+            Some(env!("CARGO_PKG_VERSION")),
         );
     }
 }
