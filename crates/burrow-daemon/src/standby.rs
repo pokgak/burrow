@@ -29,8 +29,46 @@ pub const IDLE: Duration = Duration::from_secs(600);
 /// How long after the create it follows a standby is made.
 pub const SETTLE: Duration = Duration::from_secs(1);
 
-/// The most standbys a node keeps, one per warm snapshot at most.
+/// The most standbys a node keeps, across every warm snapshot.
+/// `BURROWD_STANDBY_MAX` overrides it.
 pub const MAX: usize = 4;
+
+/// The most standbys one warm snapshot keeps ready.
+/// `BURROWD_STANDBY_DEPTH` overrides it.
+pub const DEPTH: usize = 1;
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// [`MAX`], or what the environment sets it to.
+pub fn max() -> usize {
+    static SET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| env_usize("BURROWD_STANDBY_MAX", MAX))
+}
+
+/// The CPU a standby charges the node while it waits, paused. 0, the
+/// default, charges its vCPUs whole, as a sandbox with no reservation.
+/// `BURROWD_STANDBY_RESERVED_CPUS` sets it.
+pub fn reserved_cpus() -> f64 {
+    static SET: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("BURROWD_STANDBY_RESERVED_CPUS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|cpus: &f64| *cpus >= 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
+/// [`DEPTH`], or what the environment sets it to.
+pub fn depth() -> usize {
+    static SET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| env_usize("BURROWD_STANDBY_DEPTH", DEPTH).max(1))
+}
 
 /// Memory a node keeps available beside its standbys, in MiB. A node with
 /// less tears its standbys down, and one that would have less makes none.
@@ -59,48 +97,77 @@ pub struct Standby {
 /// The standbys a node keeps, by the warm snapshot directory each restored.
 #[derive(Default)]
 pub struct Standbys {
-    ready: std::sync::Mutex<HashMap<PathBuf, Standby>>,
-    making: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    ready: std::sync::Mutex<HashMap<PathBuf, Vec<Standby>>>,
+    making: std::sync::Mutex<HashMap<PathBuf, usize>>,
 }
 
 impl Standbys {
     /// Claims the making of a standby of the snapshot in `dir`, when it has
-    /// none ready or on the way and the node has room.
+    /// fewer than [`depth`] ready or on the way and the node has room.
     pub fn claim(&self, dir: &Path) -> bool {
         let ready = self.ready.lock().unwrap();
         let mut making = self.making.lock().unwrap();
-        if ready.contains_key(dir) || making.contains(dir) || ready.len() + making.len() >= MAX {
+        let here = ready.get(dir).map_or(0, Vec::len) + making.get(dir).copied().unwrap_or(0);
+        let total = ready.values().map(Vec::len).sum::<usize>() + making.values().sum::<usize>();
+        if here >= depth() || total >= max() {
             return false;
         }
-        making.insert(dir.to_path_buf())
+        *making.entry(dir.to_path_buf()).or_default() += 1;
+        true
     }
 
     /// Ends a claim, keeping `made` when there is one.
     pub fn made(&self, dir: &Path, made: Option<Standby>) {
         let mut ready = self.ready.lock().unwrap();
-        self.making.lock().unwrap().remove(dir);
+        {
+            let mut making = self.making.lock().unwrap();
+            if let Some(count) = making.get_mut(dir) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    making.remove(dir);
+                }
+            }
+        }
         if let Some(standby) = made {
-            ready.insert(dir.to_path_buf(), standby);
+            ready.entry(dir.to_path_buf()).or_default().push(standby);
         }
     }
 
-    /// Takes the standby of the snapshot in `dir`.
+    /// Takes the oldest standby of the snapshot in `dir`.
     pub fn take(&self, dir: &Path) -> Option<Standby> {
-        self.ready.lock().unwrap().remove(dir)
+        let mut ready = self.ready.lock().unwrap();
+        let queue = ready.get_mut(dir)?;
+        let standby = (!queue.is_empty()).then(|| queue.remove(0));
+        if queue.is_empty() {
+            ready.remove(dir);
+        }
+        standby
     }
 
     /// Takes the standby `id` if it is still waiting.
     pub fn expire(&self, id: &str) -> Option<Standby> {
         let mut ready = self.ready.lock().unwrap();
-        let dir = ready
-            .iter()
-            .find(|(_, standby)| standby.id == id)
-            .map(|(dir, _)| dir.clone())?;
-        ready.remove(&dir)
+        let (dir, at) = ready.iter().find_map(|(dir, queue)| {
+            queue
+                .iter()
+                .position(|standby| standby.id == id)
+                .map(|at| (dir.clone(), at))
+        })?;
+        let queue = ready.get_mut(&dir)?;
+        let standby = queue.remove(at);
+        if queue.is_empty() {
+            ready.remove(&dir);
+        }
+        Some(standby)
     }
 
     /// Takes every standby, for a node stopping.
     pub fn drain(&self) -> Vec<Standby> {
-        self.ready.lock().unwrap().drain().map(|(_, s)| s).collect()
+        self.ready
+            .lock()
+            .unwrap()
+            .drain()
+            .flat_map(|(_, queue)| queue)
+            .collect()
     }
 }

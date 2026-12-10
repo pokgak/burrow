@@ -11012,9 +11012,20 @@ impl SandboxManager {
         environment: &crate::oci::ImageEnvironment,
         guest_os: burrow_vmm::GuestOs,
     ) {
-        if !self.standbys.claim(&snapshot.dir) {
-            return;
+        // Top the snapshot's standbys up to the configured depth, a task per
+        // claim, so a burst that drained them refills in parallel.
+        while self.standbys.claim(&snapshot.dir) {
+            self.standby_one(template, snapshot, environment, guest_os);
         }
+    }
+
+    fn standby_one(
+        &self,
+        template: &str,
+        snapshot: &crate::warm::Warm,
+        environment: &crate::oci::ImageEnvironment,
+        guest_os: burrow_vmm::GuestOs,
+    ) {
         let (manager, template, snapshot, environment) = (
             self.clone(),
             template.to_string(),
@@ -11087,6 +11098,7 @@ impl SandboxManager {
         let cpu = self
             .hold_cpu(charge_of(&common::ResourcePolicy {
                 vcpus: snapshot.shape.vcpus,
+                reserved_cpus: crate::standby::reserved_cpus(),
                 ..Default::default()
             }))
             .await?;
